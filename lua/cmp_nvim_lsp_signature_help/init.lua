@@ -2,6 +2,8 @@ local cmp = require('cmp')
 
 local source = {}
 
+local has_nvim_0_11 = vim.fn.has('nvim-0.11') == 1
+
 source.new = function()
   return setmetatable({
     signature_help = nil,
@@ -59,7 +61,7 @@ source.complete = function(self, params, callback)
     isRetrigger = not not self.signature_help,
     activeSignatureHelp = self.signature_help,
   }
-  client.request('textDocument/signatureHelp', request, function(_, signature_help)
+  local handler = function(_, signature_help)
     self.signature_help = signature_help
 
     if not signature_help then
@@ -69,19 +71,26 @@ source.complete = function(self, params, callback)
     self.signature_help.activeSignature = self.signature_help.activeSignature or 0
     callback({
       isIncomplete = true,
-      items = self:_items(self.signature_help),
+      items = self:_items(self.signature_help, client.offset_encoding),
     })
-  end)
+  end
+
+  -- Client methods take `self` since Neovim 0.11.
+  if has_nvim_0_11 then
+    client:request('textDocument/signatureHelp', request, handler)
+  else
+    client.request('textDocument/signatureHelp', request, handler)
+  end
 end
 
-source._items = function(self, signature_help)
+source._items = function(self, signature_help, offset_encoding)
   if not signature_help or not signature_help.signatures then
     return {}
   end
 
   local items = {}
   for _, signature in ipairs(signature_help.signatures) do
-    local item = self:_item(signature, signature_help.activeParameter)
+    local item = self:_item(signature, signature_help.activeParameter, offset_encoding)
     if item then
       table.insert(items, item)
     end
@@ -90,7 +99,7 @@ source._items = function(self, signature_help)
   return items
 end
 
-source._item = function(self, signature, parameter_index)
+source._item = function(self, signature, parameter_index, offset_encoding)
   local parameters = signature.parameters
   if not parameters then
     return nil
@@ -106,7 +115,7 @@ source._item = function(self, signature, parameter_index)
   local arguments = {}
   for i, parameter in ipairs(parameters) do
     if i == parameter_index then
-      table.insert(arguments, self:_parameter_label(signature, parameter))
+      table.insert(arguments, self:_parameter_label(signature, parameter, offset_encoding))
     end
   end
 
@@ -121,16 +130,16 @@ source._item = function(self, signature, parameter_index)
     insertText = self:_matchstr(label, [[\k\+]]),
     word = '',
     preselect = true,
-    documentation = self:_docs(signature, parameter_index),
+    documentation = self:_docs(signature, parameter_index, offset_encoding),
   }
 end
 
-source._docs = function(self, signature, parameter_index)
+source._docs = function(self, signature, parameter_index, offset_encoding)
   local documentation = {}
 
   -- signature label.
   if signature.label then
-    table.insert(documentation, self:_signature_label(signature, parameter_index))
+    table.insert(documentation, self:_signature_label(signature, parameter_index, offset_encoding))
   end
 
   -- parameter docs.
@@ -163,10 +172,10 @@ source._docs = function(self, signature, parameter_index)
   return { kind = 'markdown', value = table.concat(documentation, '\n') }
 end
 
-source._signature_label = function(self, signature, parameter_index)
+source._signature_label = function(self, signature, parameter_index, offset_encoding)
   local label = signature.label
   if parameter_index then
-    local s, e = string.find(label, self:_parameter_label(signature, signature.parameters[parameter_index]), 1, true)
+    local s, e = string.find(label, self:_parameter_label(signature, signature.parameters[parameter_index], offset_encoding), 1, true)
     if s and e then
       local active = string.sub(label, s, e)
       label = string.gsub(label, vim.pesc(active), '***' .. active .. '***')
@@ -175,20 +184,37 @@ source._signature_label = function(self, signature, parameter_index)
   return label
 end
 
-source._parameter_label = function(_, signature, parameter)
+source._parameter_label = function(self, signature, parameter, offset_encoding)
   local label = parameter.label
   if type(label) == 'table' then
     label = signature.label:sub(
-      1 + vim.str_byteindex(signature.label, label[1]),
-      vim.str_byteindex(signature.label, label[2])
+      1 + self:_byteindex(signature.label, label[1], offset_encoding),
+      self:_byteindex(signature.label, label[2], offset_encoding)
     )
   end
   return label
 end
 
+-- Convert an offset in the client's encoding to a byte index.
+source._byteindex = function(_, str, index, offset_encoding)
+  offset_encoding = offset_encoding or 'utf-16'
+  if has_nvim_0_11 then
+    return vim.str_byteindex(str, offset_encoding, index, false)
+  end
+  if offset_encoding == 'utf-8' then
+    return index
+  end
+  return vim.str_byteindex(str, index, offset_encoding == 'utf-16')
+end
+
 source._get_client = function(self)
-  local get_clients = vim.lsp.get_clients or vim.lsp.buf_get_clients
-  for _, client in pairs(get_clients()) do
+  local clients
+  if vim.lsp.get_clients then
+    clients = vim.lsp.get_clients({ bufnr = 0 })
+  else
+    clients = vim.lsp.buf_get_clients(0)
+  end
+  for _, client in pairs(clients) do
     if self:_get(client.server_capabilities, { 'signatureHelpProvider' }) then
       return client
     end
